@@ -54,8 +54,8 @@ jobs:
                   applicationId "dev.local.thermo"
                   minSdk 26
                   targetSdk 35
-                  versionCode 2
-                  versionName "1.1"
+                  versionCode 3
+                  versionName "1.2"
               }
 
               signingConfigs {
@@ -98,6 +98,8 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
 
               <application
                   android:label="@string/app_name"
@@ -122,6 +124,16 @@ jobs:
                           android:resource="@xml/widget_info"/>
                   </receiver>
 
+                  <receiver android:name=".BootReceiver"
+                      android:exported="true"
+                      android:directBootAware="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
+
                   <service android:name=".TempTile" android:exported="true"
                       android:icon="@drawable/ic_thermo" android:label="@string/app_name"
                       android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
@@ -131,9 +143,17 @@ jobs:
                   </service>
 
                   <service android:name=".TempService" android:exported="false"
+                      android:directBootAware="true"
                       android:foregroundServiceType="specialUse">
                       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                           android:value="CPU temperature readout on an automotive Android box"/>
+                  </service>
+
+                  <service android:name=".OverlayService" android:exported="false"
+                      android:directBootAware="true"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Draggable CPU temperature overlay on an automotive Android box"/>
                   </service>
               </application>
           </manifest>
@@ -157,14 +177,18 @@ jobs:
               android:id="@+id/root"
               android:orientation="vertical"
               android:layout_width="match_parent" android:layout_height="match_parent"
-              android:padding="8dp" android:background="#CC101418">
+              android:padding="8dp">
               <TextView android:id="@+id/temp"
                   android:layout_width="wrap_content" android:layout_height="wrap_content"
                   android:textSize="26sp" android:textStyle="bold"
-                  android:textColor="#FFFFFFFF" android:text="--°"/>
+                  android:textColor="#FFFFFFFF"
+                  android:shadowColor="#FF000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="4"
+                  android:text="--°"/>
               <TextView android:id="@+id/sub"
                   android:layout_width="wrap_content" android:layout_height="wrap_content"
-                  android:textSize="10sp" android:textColor="#FF9FB3C8" android:text="tap to refresh"/>
+                  android:textSize="10sp" android:textColor="#FFB0BEC5"
+                  android:shadowColor="#FF000000" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="3"
+                  android:text="tap to refresh"/>
           </LinearLayout>
           EOF
 
@@ -183,6 +207,184 @@ jobs:
       - name: 'Проект: Java'
         run: |
           J=app/src/main/java/dev/local/thermo
+
+          cat > $J/Prefs.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+
+          public final class Prefs {
+              private Prefs() {}
+
+              public static SharedPreferences get(Context c) {
+                  if (Build.VERSION.SDK_INT >= 24) {
+                      Context d = c.createDeviceProtectedStorageContext();
+                      SharedPreferences np = d.getSharedPreferences("thermo", Context.MODE_PRIVATE);
+                      SharedPreferences old = c.getSharedPreferences("thermo", Context.MODE_PRIVATE);
+                      if (!old.getAll().isEmpty() && np.getAll().isEmpty()) {
+                          for (java.util.Map.Entry<String, ?> e : old.getAll().entrySet()) {
+                              Object v = e.getValue();
+                              if (v instanceof Boolean) np.edit().putBoolean(e.getKey(), (Boolean) v).apply();
+                              else if (v instanceof Integer) np.edit().putInt(e.getKey(), (Integer) v).apply();
+                              else if (v instanceof Float) np.edit().putFloat(e.getKey(), (Float) v).apply();
+                              else if (v instanceof String) np.edit().putString(e.getKey(), (String) v).apply();
+                          }
+                          old.edit().clear().apply();
+                      }
+                      return np;
+                  }
+                  return c.getSharedPreferences("thermo", Context.MODE_PRIVATE);
+              }
+
+              public static boolean auto(Context c) { return get(c).getBoolean("auto", false); }
+              public static void setAuto(Context c, boolean v) { get(c).edit().putBoolean("auto", v).apply(); }
+
+              public static boolean overlay(Context c) { return get(c).getBoolean("overlay", false); }
+              public static void setOverlay(Context c, boolean v) { get(c).edit().putBoolean("overlay", v).apply(); }
+
+              public static int alpha(Context c) { return get(c).getInt("alpha", 100); }
+              public static void setAlpha(Context c, int v) { get(c).edit().putInt("alpha", v).apply(); }
+
+              public static int size(Context c) { return get(c).getInt("size", 28); }
+              public static void setSize(Context c, int v) { get(c).edit().putInt("size", v).apply(); }
+
+              public static int x(Context c) { return get(c).getInt("x", 60); }
+              public static int y(Context c) { return get(c).getInt("y", 120); }
+              public static void pos(Context c, int x, int y) { get(c).edit().putInt("x", x).putInt("y", y).apply(); }
+          }
+          EOF
+
+          cat > $J/BootReceiver.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.provider.Settings;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent i) {
+                  if (!Prefs.auto(c)) return;
+                  try { c.startForegroundService(new Intent(c, TempService.class)); } catch (Throwable ignored) {}
+                  if (Prefs.overlay(c) && Settings.canDrawOverlays(c)) {
+                      try { c.startForegroundService(new Intent(c, OverlayService.class)); } catch (Throwable ignored) {}
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/TempView.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.Typeface;
+          import android.view.View;
+
+          import java.util.Locale;
+
+          public class TempView extends View {
+
+              private float c = Float.NaN;
+              private String name = "";
+              private int status = -1;
+              private float headroom = Float.NaN;
+
+              private final Paint big = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint bar = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint mark = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint lbl = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final float d;
+
+              private static final int COLD = Color.rgb(41, 121, 255);
+              private static final int WARM = Color.rgb(255, 179, 0);
+              private static final int HOT  = Color.rgb(229, 57, 53);
+              private static final int OVER = Color.rgb(136, 14, 79);
+
+              public TempView(Context ctx) {
+                  super(ctx);
+                  d = getResources().getDisplayMetrics().density;
+                  big.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  big.setTextAlign(Paint.Align.CENTER);
+                  lbl.setTextAlign(Paint.Align.CENTER);
+                  lbl.setColor(Color.rgb(159, 179, 200));
+              }
+
+              public static int colorFor(float t) {
+                  if (t <= 40f) return COLD;
+                  if (t <= 60f) return WARM;
+                  if (t <= 80f) return HOT;
+                  return OVER;
+              }
+
+              public void set(float c, String name, int status, float headroom) {
+                  this.c = c; this.name = name == null ? "" : name;
+                  this.status = status; this.headroom = headroom;
+                  invalidate();
+              }
+
+              @Override protected void onMeasure(int w, int h) {
+                  int width = MeasureSpec.getSize(w);
+                  int height = Math.round(150 * d);
+                  setMeasuredDimension(width, resolveSize(height, h));
+              }
+
+              private float frac(float t) {
+                  if (t <= 0) return 0;
+                  if (t <= 40) return t / 40f / 3f;
+                  if (t <= 60) return (1f + (t - 40f) / 20f) / 3f;
+                  if (t <= 80) return (2f + (t - 60f) / 20f) / 3f;
+                  return 1f;
+              }
+
+              @Override protected void onDraw(Canvas cv) {
+                  float w = getWidth(), cx = w / 2f;
+                  boolean has = !Float.isNaN(c);
+
+                  big.setTextSize(44 * d);
+                  big.setColor(has ? colorFor(c) : Color.rgb(120, 130, 140));
+                  cv.drawText(has ? String.format(Locale.US, "%.1f°C", c) : "--°", cx, 48 * d, big);
+
+                  lbl.setTextSize(11 * d);
+                  String s1 = (has ? name + " · " : "") + "T" + status
+                          + (Float.isNaN(headroom) ? "" : String.format(Locale.US, " · запас %.2f", headroom));
+                  cv.drawText(s1, cx, 66 * d, lbl);
+
+                  float left = 16 * d, right = w - 16 * d, top = 80 * d, bh = 16 * d;
+                  float seg = (right - left) / 3f;
+                  bar.setColor(COLD); cv.drawRect(left, top, left + seg, top + bh, bar);
+                  bar.setColor(WARM); cv.drawRect(left + seg, top, left + 2 * seg, top + bh, bar);
+                  bar.setColor(HOT);  cv.drawRect(left + 2 * seg, top, right, top + bh, bar);
+
+                  if (has) {
+                      float mx = left + frac(c) * (right - left);
+                      mark.setColor(Color.WHITE);
+                      cv.drawRect(mx - 1.5f * d, top - 4 * d, mx + 1.5f * d, top + bh + 4 * d, mark);
+                      mark.setColor(Color.BLACK);
+                      cv.drawRect(mx - 0.5f * d, top - 4 * d, mx + 0.5f * d, top + bh + 4 * d, mark);
+                  }
+
+                  lbl.setTextSize(10 * d);
+                  float ly = top + bh + 14 * d;
+                  cv.drawText("0", left, ly, lbl);
+                  cv.drawText("40", left + seg, ly, lbl);
+                  cv.drawText("60", left + 2 * seg, ly, lbl);
+                  cv.drawText("80", right, ly, lbl);
+
+                  String s2 = has
+                          ? (c <= 40 ? "ХОЛОДНО" : c <= 60 ? "ТЕПЛО" : c <= 80 ? "ГОРЯЧО" : "ПЕРЕГРЕВ")
+                          : "нет данных";
+                  lbl.setTextSize(12 * d);
+                  lbl.setColor(has ? colorFor(c) : Color.rgb(120, 130, 140));
+                  cv.drawText(s2, cx, ly + 18 * d, lbl);
+                  lbl.setColor(Color.rgb(159, 179, 200));
+              }
+          }
+          EOF
 
           cat > $J/TempReader.java <<'EOF'
           package dev.local.thermo;
@@ -361,10 +563,13 @@ jobs:
               public static void push(Context c, AppWidgetManager m, int[] ids) {
                   if (ids == null || ids.length == 0) return;
                   TempReader.Reading r = TempReader.best(c);
+                  float a = Prefs.alpha(c) / 100f;
                   RemoteViews rv = new RemoteViews(c.getPackageName(), R.layout.widget);
                   rv.setTextViewText(R.id.temp, r == null ? "--°" : String.format(Locale.US, "%.0f°", r.c));
                   rv.setTextViewText(R.id.sub,
                           (r == null ? "нет доступа" : r.name) + " · T" + TempReader.status(c));
+                  rv.setFloat(R.id.temp, "setAlpha", a);
+                  rv.setFloat(R.id.sub, "setAlpha", a);
                   rv.setOnClickPendingIntent(R.id.root, PendingIntent.getBroadcast(
                           c, 0, new Intent(c, TempWidget.class).setAction(REFRESH),
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
@@ -457,7 +662,8 @@ jobs:
                       TempReader.Reading r = TempReader.best(this);
                       String text = r == null ? "нет доступа к датчикам"
                               : String.format(Locale.US, "%.1f °C · %s", r.c, r.name);
-                      getSystemService(NotificationManager.class).notify(ID, build(text));
+                      try { getSystemService(NotificationManager.class).notify(ID, build(text)); }
+                      catch (Throwable ignored) {}
                       TempWidget.refreshAll(this);
                       TileService.requestListeningState(this, new ComponentName(this, TempTile.class));
                   } catch (Throwable ignored) {}
@@ -479,6 +685,157 @@ jobs:
           }
           EOF
 
+          cat > $J/OverlayService.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.Typeface;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.util.DisplayMetrics;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewConfiguration;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+
+          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          public class OverlayService extends Service {
+
+              public static volatile boolean running = false;
+              private static final String CH = "thermo_ov";
+              private static final int ID = 2;
+
+              private WindowManager wm;
+              private WindowManager.LayoutParams lp;
+              private TextView tv;
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private ExecutorService ex;
+              private int sw, sh;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public void onCreate() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(
+                          CH, "Оверлей", NotificationManager.IMPORTANCE_LOW));
+                  Notification n = new Notification.Builder(this, CH)
+                          .setSmallIcon(R.drawable.ic_thermo)
+                          .setContentTitle("Thermo: оверлей включён")
+                          .setOngoing(true).setOnlyAlertOnce(true).build();
+                  if (Build.VERSION.SDK_INT >= 34)
+                      startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  else startForeground(ID, n);
+                  running = true;
+
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  DisplayMetrics dm = getResources().getDisplayMetrics();
+                  sw = dm.widthPixels; sh = dm.heightPixels;
+
+                  tv = new TextView(this);
+                  tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, Prefs.size(this));
+                  tv.setShadowLayer(6f, 0f, 1f, Color.BLACK);
+                  tv.setAlpha(Prefs.alpha(this) / 100f);
+                  tv.setText("--°");
+                  tv.setTextColor(Color.WHITE);
+                  int pad = Math.round(6 * dm.density);
+                  tv.setPadding(pad, pad, pad, pad);
+
+                  lp = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.TOP | Gravity.START;
+                  lp.x = Prefs.x(this);
+                  lp.y = Prefs.y(this);
+
+                  final int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+                  tv.setOnTouchListener(new View.OnTouchListener() {
+                      float dx, dy; int sx, sy; boolean drag;
+                      @Override public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  dx = e.getRawX(); dy = e.getRawY();
+                                  sx = lp.x; sy = lp.y; drag = false;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  int mx = Math.round(e.getRawX() - dx);
+                                  int my = Math.round(e.getRawY() - dy);
+                                  if (drag || Math.abs(mx) > slop || Math.abs(my) > slop) {
+                                      drag = true;
+                                      lp.x = sx + mx; lp.y = sy + my;
+                                      clamp();
+                                      try { wm.updateViewLayout(tv, lp); } catch (Throwable ignored) {}
+                                  }
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  if (drag) Prefs.pos(OverlayService.this, lp.x, lp.y);
+                                  else { TempReader.reset(); h.post(OverlayService.this::tick); }
+                                  return true;
+                          }
+                          return false;
+                      }
+                  });
+
+                  wm.addView(tv, lp);
+                  ex = Executors.newSingleThreadExecutor();
+                  h.post(this::tick);
+              }
+
+              private void tick() {
+                  if (!running) return;
+                  ex.execute(() -> {
+                      final TempReader.Reading r = TempReader.best(this);
+                      h.post(() -> {
+                          if (!running || tv == null) return;
+                          if (r == null) { tv.setText("t° n/a"); tv.setTextColor(Color.LTGRAY); }
+                          else {
+                              tv.setText(String.format(Locale.US, "%.0f°", r.c));
+                              tv.setTextColor(TempView.colorFor(r.c));
+                          }
+                          clamp();
+                          try { wm.updateViewLayout(tv, lp); } catch (Throwable ignored) {}
+                      });
+                  });
+                  h.postDelayed(this::tick, 5000);
+              }
+
+              private void clamp() {
+                  int w = tv.getWidth() > 0 ? tv.getWidth() : Math.round(100 * getResources().getDisplayMetrics().density);
+                  int hh = tv.getHeight() > 0 ? tv.getHeight() : Math.round(48 * getResources().getDisplayMetrics().density);
+                  lp.x = Math.max(0, Math.min(lp.x, sw - w));
+                  lp.y = Math.max(0, Math.min(lp.y, sh - hh));
+              }
+
+              @Override public void onDestroy() {
+                  running = false;
+                  h.removeCallbacksAndMessages(null);
+                  if (ex != null) ex.shutdownNow();
+                  try { if (tv != null) wm.removeView(tv); } catch (Throwable ignored) {}
+                  tv = null;
+                  getSystemService(NotificationManager.class).cancel(ID);
+              }
+          }
+          EOF
+
           cat > $J/MainActivity.java <<'EOF'
           package dev.local.thermo;
 
@@ -486,83 +843,209 @@ jobs:
           import android.app.Activity;
           import android.content.Intent;
           import android.graphics.Typeface;
+          import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
           import android.widget.Button;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
+          import android.widget.SeekBar;
           import android.widget.TextView;
+          import android.widget.Toast;
 
           import java.util.List;
           import java.util.Locale;
 
           public class MainActivity extends Activity {
 
-              private TextView out;
+              private TextView out, alphaLbl, sizeLbl;
+              private TempView tempView;
+              private Button liveBtn, ovBtn, autoBtn, permBtn;
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private final Runnable loop = new Runnable() {
+                  @Override public void run() { render(); h.postDelayed(this, 2000); }
+              };
 
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
-                  int pad = (int) (16 * getResources().getDisplayMetrics().density);
+                  Prefs.get(this);
+                  float dn = getResources().getDisplayMetrics().density;
+                  int pad = Math.round(16 * dn);
+
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setPadding(pad, pad, pad, pad);
+                  root.setOnApplyWindowInsetsListener((v, in) -> {
+                      android.graphics.Insets ins = in.getInsets(android.view.WindowInsets.Type.systemBars());
+                      v.setPadding(pad + ins.left, pad + ins.top, pad + ins.right, pad + ins.bottom);
+                      return in;
+                  });
 
-                  out = new TextView(this);
-                  out.setTextSize(13);
-                  out.setTypeface(Typeface.MONOSPACE);
+                  tempView = new TempView(this);
+                  root.addView(tempView);
 
                   Button refresh = new Button(this);
                   refresh.setText("Обновить");
-                  refresh.setOnClickListener(v -> { TempReader.reset(); render(); });
+                  refresh.setOnClickListener(v -> { TempReader.reset(); render(); TempWidget.refreshAll(this); });
+                  root.addView(refresh);
 
-                  Button live = new Button(this);
-                  live.setText("LIVE: вкл / выкл");
-                  live.setOnClickListener(v -> {
+                  liveBtn = new Button(this);
+                  liveBtn.setOnClickListener(v -> {
                       Intent i = new Intent(this, TempService.class);
                       if (TempService.running) stopService(i); else startForegroundService(i);
                       render();
                   });
+                  root.addView(liveBtn);
 
-                  root.addView(refresh);
-                  root.addView(live);
+                  ovBtn = new Button(this);
+                  ovBtn.setOnClickListener(v -> {
+                      if (OverlayService.running) {
+                          Prefs.setOverlay(this, false);
+                          stopService(new Intent(this, OverlayService.class));
+                      } else {
+                          if (!Settings.canDrawOverlays(this)) { askOverlay(); return; }
+                          Prefs.setOverlay(this, true);
+                          startForegroundService(new Intent(this, OverlayService.class));
+                      }
+                      render();
+                  });
+                  root.addView(ovBtn);
+
+                  autoBtn = new Button(this);
+                  autoBtn.setOnClickListener(v -> {
+                      boolean nv = !Prefs.auto(this);
+                      Prefs.setAuto(this, nv);
+                      Toast.makeText(this, nv
+                              ? "Автозапуск включён: сервисы стартуют при загрузке устройства"
+                              : "Автозапуск выключен", Toast.LENGTH_LONG).show();
+                      render();
+                  });
+                  root.addView(autoBtn);
+
+                  permBtn = new Button(this);
+                  permBtn.setText("Разрешить показ поверх приложений");
+                  permBtn.setOnClickListener(v -> askOverlay());
+                  root.addView(permBtn);
+
                   if (Build.VERSION.SDK_INT >= 33) {
-                      Button perm = new Button(this);
-                      perm.setText("Разрешить уведомления");
-                      perm.setOnClickListener(v ->
+                      Button notif = new Button(this);
+                      notif.setText("Разрешить уведомления");
+                      notif.setOnClickListener(v ->
                               requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1));
-                      root.addView(perm);
+                      root.addView(notif);
                   }
+
+                  alphaLbl = new TextView(this);
+                  root.addView(alphaLbl);
+                  SeekBar alpha = new SeekBar(this);
+                  alpha.setMax(90);
+                  alpha.setProgress(Prefs.alpha(this) - 10);
+                  alpha.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                          int val = p + 10;
+                          Prefs.setAlpha(MainActivity.this, val);
+                          alphaLbl.setText("Прозрачность (виджет и оверлей): " + val + "%");
+                          TempWidget.refreshAll(MainActivity.this);
+                          if (u && OverlayService.running) {
+                              stopService(new Intent(MainActivity.this, OverlayService.class));
+                              startForegroundService(new Intent(MainActivity.this, OverlayService.class));
+                          }
+                      }
+                      @Override public void onStartTrackingTouch(SeekBar s) {}
+                      @Override public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  root.addView(alpha);
+
+                  sizeLbl = new TextView(this);
+                  root.addView(sizeLbl);
+                  SeekBar size = new SeekBar(this);
+                  size.setMax(34);
+                  size.setProgress(Prefs.size(this) - 14);
+                  size.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                          int val = p + 14;
+                          Prefs.setSize(MainActivity.this, val);
+                          sizeLbl.setText("Размер текста оверлея: " + val + "sp");
+                          if (u && OverlayService.running) {
+                              stopService(new Intent(MainActivity.this, OverlayService.class));
+                              startForegroundService(new Intent(MainActivity.this, OverlayService.class));
+                          }
+                      }
+                      @Override public void onStartTrackingTouch(SeekBar s) {}
+                      @Override public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  root.addView(size);
+
+                  out = new TextView(this);
+                  out.setTextSize(13);
+                  out.setTypeface(Typeface.MONOSPACE);
                   root.addView(out);
 
                   ScrollView sv = new ScrollView(this);
-                  sv.setFitsSystemWindows(true);
                   sv.addView(root);
                   setContentView(sv);
                   render();
               }
 
-              @Override protected void onResume() { super.onResume(); render(); }
+              private void askOverlay() {
+                  Toast.makeText(this, "Включите «Показ поверх других приложений» для Thermo",
+                          Toast.LENGTH_LONG).show();
+                  try {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                  } catch (Throwable t) {
+                      try { startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                              Uri.parse("package:" + getPackageName()))); } catch (Throwable ignored) {}
+                  }
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  h.post(loop);
+                  permBtn.setVisibility(Settings.canDrawOverlays(this) ? TextView.GONE : TextView.VISIBLE);
+              }
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  h.removeCallbacks(loop);
+              }
 
               private void render() {
+                  TempReader.Reading r = TempReader.best(this);
+                  int st = TempReader.status(this);
+                  float hd = TempReader.headroom(this);
+                  tempView.set(r == null ? Float.NaN : r.c, r == null ? "" : r.name, st, hd);
+
+                  liveBtn.setText(TempService.running ? "LIVE: выключить" : "LIVE: включить");
+                  ovBtn.setText(OverlayService.running ? "Оверлей: выключить" : "Оверлей: включить");
+                  autoBtn.setText(Prefs.auto(this) ? "Автозапуск: вкл" : "Автозапуск: выкл");
+                  permBtn.setVisibility(Settings.canDrawOverlays(this) ? TextView.GONE : TextView.VISIBLE);
+                  alphaLbl.setText("Прозрачность (виджет и оверлей): " + Prefs.alpha(this) + "%");
+                  sizeLbl.setText("Размер текста оверлея: " + Prefs.size(this) + "sp");
+
                   StringBuilder sb = new StringBuilder();
-                  sb.append("thermal status : T").append(TempReader.status(this)).append('\n');
-                  float h = TempReader.headroom(this);
+                  sb.append("thermal status : T").append(st).append('\n');
                   sb.append("headroom(10s)  : ")
-                    .append(Float.isNaN(h) ? "n/a" : String.format(Locale.US, "%.2f", h)).append('\n');
+                    .append(Float.isNaN(hd) ? "n/a" : String.format(Locale.US, "%.2f", hd)).append('\n');
                   sb.append("DUMP           : ").append(TempReader.hasDump(this) ? "есть" : "нет").append('\n');
-                  sb.append("LIVE           : ").append(TempService.running ? "вкл" : "выкл").append("\n\n");
+                  sb.append("оверлей-разреш.: ").append(Settings.canDrawOverlays(this) ? "есть" : "нет").append('\n');
+                  sb.append("LIVE           : ").append(TempService.running ? "вкл" : "выкл").append('\n');
+                  sb.append("оверлей        : ").append(OverlayService.running ? "вкл" : "выкл").append('\n');
+                  sb.append("автозапуск     : ").append(Prefs.auto(this) ? "вкл" : "выкл").append("\n\n");
 
                   List<TempReader.Reading> sys = TempReader.sysfs();
                   sb.append("— sysfs (").append(sys.size()).append(") —\n");
-                  for (TempReader.Reading r : sys) sb.append(String.format(Locale.US, "%6.1f  %s%n", r.c, r.name));
+                  for (TempReader.Reading x : sys) sb.append(String.format(Locale.US, "%6.1f  %s%n", x.c, x.name));
                   if (sys.isEmpty()) {
                       List<TempReader.Reading> hal = TempReader.hal(this);
                       sb.append("\n— Thermal HAL (").append(hal.size()).append(") —\n");
-                      for (TempReader.Reading r : hal) sb.append(String.format(Locale.US, "%6.1f  %s%n", r.c, r.name));
+                      for (TempReader.Reading x : hal) sb.append(String.format(Locale.US, "%6.1f  %s%n", x.c, x.name));
                       if (hal.isEmpty()) sb.append("\nВыдать DUMP по adb и нажать «Обновить».\n");
                   }
                   out.setText(sb.toString());
-                  TempWidget.refreshAll(this);
               }
           }
           EOF
@@ -643,6 +1126,6 @@ jobs:
         run: |
           gh release delete latest --cleanup-tag --yes 2>/dev/null || true
           gh release create latest Thermo.apk \
-            --title "Thermo 1.1 (build ${{ github.run_number }})" \
+            --title "Thermo 1.2 (build ${{ github.run_number }})" \
             --notes "Размер: ${{ steps.apk.outputs.size_kb }} КБ · SHA-256: ${{ steps.apk.outputs.sha }}" \
             --latest
