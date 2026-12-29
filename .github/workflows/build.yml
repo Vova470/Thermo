@@ -54,8 +54,8 @@ jobs:
                   applicationId "dev.local.thermo"
                   minSdk 26
                   targetSdk 35
-                  versionCode 7
-                  versionName "1.6"
+                  versionCode 8
+                  versionName "1.7"
               }
 
               signingConfigs {
@@ -369,11 +369,13 @@ jobs:
                   if (!ACTION.equals(i.getAction())) return;
                   if (Prefs.ovMode(c) == 1) {
                       if (OverlayService.running) {
-                          OverlayService.toggleVisible();
+                          OverlayService.showTap();
                       } else if (Settings.canDrawOverlays(c)) {
                           Prefs.setOverlay(c, true);
-                          try { c.startForegroundService(new Intent(c, OverlayService.class)); }
-                          catch (Throwable ignored) {}
+                          try {
+                              c.startForegroundService(new Intent(c, OverlayService.class)
+                                      .putExtra("show", true));
+                          } catch (Throwable ignored) {}
                       }
                   } else {
                       try {
@@ -725,7 +727,7 @@ jobs:
               @Override public void onClick() {
                   TempReader.reset();
                   if (OverlayService.running && Prefs.ovMode(this) == 1) {
-                      OverlayService.toggleVisible();
+                      OverlayService.showTap();
                   } else {
                       Intent i = new Intent(this, TempService.class);
                       if (TempService.running) stopService(i); else startForegroundService(i);
@@ -833,25 +835,30 @@ jobs:
               public static volatile boolean running = false;
               private static volatile OverlayService instance;
               private static final int ID = 2;
+              private static final long SHOW_MS = 5000;
 
               private WindowManager wm;
               private WindowManager.LayoutParams lp;
               private TextView tv;
               private boolean visible = true;
               private final Handler h = new Handler(Looper.getMainLooper());
+              private final Runnable hide = new Runnable() {
+                  @Override public void run() { visible = false; applyVis(); }
+              };
               private ExecutorService ex;
               private int sw, sh;
 
               @Override public IBinder onBind(Intent i) { return null; }
 
-              public static void toggleVisible() {
+              public static void showTap() {
                   final OverlayService s = instance;
-                  if (s != null) s.h.post(() -> { s.visible = !s.visible; s.applyVis(); });
+                  if (s != null) s.h.post(s::showForTap);
               }
 
               public static void applyMode() {
                   final OverlayService s = instance;
                   if (s != null) s.h.post(() -> {
+                      s.h.removeCallbacks(s.hide);
                       s.visible = Prefs.ovMode(s) == 0;
                       s.applyVis();
                   });
@@ -859,7 +866,15 @@ jobs:
 
               public static void poke() {
                   final OverlayService s = instance;
-                  if (s != null) s.h.post(s::tick);
+                  if (s != null) s.h.post(s::refresh);
+              }
+
+              private void showForTap() {
+                  visible = true;
+                  applyVis();
+                  refresh();
+                  h.removeCallbacks(hide);
+                  h.postDelayed(hide, SHOW_MS);
               }
 
               private void applyVis() {
@@ -871,7 +886,7 @@ jobs:
                   Notif.init(this);
                   Notification n = Notif.base(this, Notif.CH_OV)
                           .setContentTitle("Thermo: оверлей")
-                          .setContentText("Перетащите показатель в любое место экрана")
+                          .setContentText("Режим «по тапу»: коснитесь экрана — значение на 5 с")
                           .setContentIntent(Notif.tapIntent(this))
                           .build();
                   if (Build.VERSION.SDK_INT >= 34)
@@ -899,7 +914,8 @@ jobs:
                           WindowManager.LayoutParams.WRAP_CONTENT,
                           WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                           WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                  | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
                           PixelFormat.TRANSLUCENT);
                   lp.gravity = Gravity.TOP | Gravity.START;
                   lp.x = Prefs.x(this);
@@ -910,6 +926,9 @@ jobs:
                       float dx, dy; int sx, sy; boolean drag;
                       @Override public boolean onTouch(View v, MotionEvent e) {
                           switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_OUTSIDE:
+                                  if (Prefs.ovMode(OverlayService.this) == 1) showForTap();
+                                  return true;
                               case MotionEvent.ACTION_DOWN:
                                   dx = e.getRawX(); dy = e.getRawY();
                                   sx = lp.x; sy = lp.y; drag = false;
@@ -925,12 +944,12 @@ jobs:
                                   }
                                   return true;
                               case MotionEvent.ACTION_UP:
-                                  if (drag) {
-                                      Prefs.pos(OverlayService.this, lp.x, lp.y);
-                                  } else if (Prefs.ovMode(OverlayService.this) == 1) {
-                                      visible = false; applyVis();
+                                  if (drag) Prefs.pos(OverlayService.this, lp.x, lp.y);
+                                  if (Prefs.ovMode(OverlayService.this) == 1) {
+                                      showForTap();
                                   } else {
-                                      TempReader.reset(); h.post(OverlayService.this::tick);
+                                      TempReader.reset();
+                                      h.post(OverlayService.this::refresh);
                                   }
                                   return true;
                           }
@@ -941,10 +960,22 @@ jobs:
                   wm.addView(tv, lp);
                   applyVis();
                   ex = Executors.newSingleThreadExecutor();
-                  h.post(this::tick);
+                  h.post(this::loop);
               }
 
-              private void tick() {
+              @Override public int onStartCommand(Intent i, int flags, int startId) {
+                  if (i != null && i.getBooleanExtra("show", false) && Prefs.ovMode(this) == 1) {
+                      h.post(this::showForTap);
+                  }
+                  return START_STICKY;
+              }
+
+              private void loop() {
+                  refresh();
+                  h.postDelayed(this::loop, 5000);
+              }
+
+              private void refresh() {
                   if (!running) return;
                   ex.execute(() -> {
                       final TempReader.Reading r = TempReader.best(this);
@@ -961,7 +992,6 @@ jobs:
                           try { wm.updateViewLayout(tv, lp); } catch (Throwable ignored) {}
                       });
                   });
-                  h.postDelayed(this::tick, 5000);
               }
 
               private void clamp() {
@@ -1070,7 +1100,7 @@ jobs:
                       Prefs.setOvMode(this, nv);
                       OverlayService.applyMode();
                       Toast.makeText(this, nv == 1
-                              ? "Режим «по тапу»: тап по уведомлению/плитке показывает оверлей, тап по оверлею прячет"
+                              ? "Режим «по тапу»: значение скрыто; тап в любом месте экрана показывает его на 5 секунд"
                               : "Режим «всегда»: оверлей виден постоянно", Toast.LENGTH_LONG).show();
                       render();
                   });
@@ -1245,7 +1275,7 @@ jobs:
                   boolean placed = TempWidget.placed(this);
                   liveBtn.setText(TempService.running ? "LIVE: выключить" : "LIVE: включить");
                   ovBtn.setText(OverlayService.running ? "Оверлей: выключить" : "Оверлей: включить");
-                  modeBtn.setText(Prefs.ovMode(this) == 0 ? "Оверлей: всегда" : "Оверлей: по тапу");
+                  modeBtn.setText(Prefs.ovMode(this) == 0 ? "Оверлей: всегда" : "Оверлей: по тапу (5 с)");
                   colorBtn.setText(Prefs.mono(this) ? "Цвет оверлея: монохром" : "Цвет оверлея: цветной");
                   widgetBtn.setText(!placed ? "Виджет: добавить на экран"
                           : (Prefs.widget(this) ? "Виджет: выключить" : "Виджет: включить"));
@@ -1262,7 +1292,7 @@ jobs:
                   sb.append("оверлей-разреш.: ").append(Settings.canDrawOverlays(this) ? "есть" : "нет").append('\n');
                   sb.append("LIVE           : ").append(TempService.running ? "вкл" : "выкл").append('\n');
                   sb.append("оверлей        : ").append(OverlayService.running ? "вкл" : "выкл").append('\n');
-                  sb.append("режим оверлея  : ").append(Prefs.ovMode(this) == 0 ? "всегда" : "по тапу").append('\n');
+                  sb.append("режим оверлея  : ").append(Prefs.ovMode(this) == 0 ? "всегда" : "по тапу (5 с)").append('\n');
                   sb.append("цвет оверлея   : ").append(Prefs.mono(this) ? "монохром" : "цветной").append('\n');
                   sb.append("виджет на экран: ").append(placed ? "да" : "нет").append('\n');
                   sb.append("виджет показ   : ").append(Prefs.widget(this) ? "вкл" : "выкл").append('\n');
@@ -1359,6 +1389,6 @@ jobs:
         run: |
           gh release delete latest --cleanup-tag --yes 2>/dev/null || true
           gh release create latest Thermo.apk \
-            --title "Thermo 1.6 (build ${{ github.run_number }})" \
+            --title "Thermo 1.7 (build ${{ github.run_number }})" \
             --notes "Размер: ${{ steps.apk.outputs.size_kb }} КБ · SHA-256: ${{ steps.apk.outputs.sha }}" \
             --latest
