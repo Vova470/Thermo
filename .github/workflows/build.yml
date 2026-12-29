@@ -559,7 +559,25 @@ jobs:
           EOF
 
       # ────────────────────────── ОКРУЖЕНИЕ ───────────────────────────────
-      - uses: actions/setup-java@v4
+      - uses:       - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK 35 (SDK уже предустановлен на раннере)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Gradle 8.9
+        run: |
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d "$HOME"
+          echo "$HOME/gradle-8.9/bin" >> "$GITHUB_PATH"
+
+      - name: Сборка release APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
         with:
           distribution: temurin
           java-version: '17'
