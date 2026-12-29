@@ -54,8 +54,8 @@ jobs:
                   applicationId "dev.local.thermo"
                   minSdk 26
                   targetSdk 35
-                  versionCode 3
-                  versionName "1.2"
+                  versionCode 5
+                  versionName "1.4"
               }
 
               signingConfigs {
@@ -208,6 +208,58 @@ jobs:
         run: |
           J=app/src/main/java/dev/local/thermo
 
+          cat > $J/Notif.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.content.Context;
+
+          public final class Notif {
+
+              public static final String CH_TEMP = "thermo_low";
+              public static final String CH_OV   = "thermo_ov_low";
+              private static final String[] OLD  = {"thermo", "thermo_ov"};
+
+              private Notif() {}
+
+              public static void init(Context c) {
+                  NotificationManager nm = c.getSystemService(NotificationManager.class);
+                  if (nm == null) return;
+                  for (String old : OLD) {
+                      try { nm.deleteNotificationChannel(old); } catch (Throwable ignored) {}
+                  }
+                  mk(nm, CH_TEMP, "Температура");
+                  mk(nm, CH_OV, "Оверлей");
+              }
+
+              private static void mk(NotificationManager nm, String id, String name) {
+                  NotificationChannel ch = new NotificationChannel(
+                          id, name, NotificationManager.IMPORTANCE_MIN);
+                  ch.setDescription("Тихое уведомление: внизу списка, без звука и вибрации");
+                  ch.setShowBadge(false);
+                  ch.setSound(null, null);
+                  ch.enableVibration(false);
+                  ch.enableLights(false);
+                  ch.setBypassDnd(false);
+                  try { nm.createNotificationChannel(ch); } catch (Throwable ignored) {}
+              }
+
+              public static Notification.Builder base(Context c, String channel) {
+                  return new Notification.Builder(c, channel)
+                          .setSmallIcon(R.drawable.ic_thermo)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setShowWhen(false)
+                          .setCategory(Notification.CATEGORY_SERVICE)
+                          .setPriority(Notification.PRIORITY_MIN)
+                          .setSortKey("zzzz_thermo")
+                          .setVisibility(Notification.VISIBILITY_PUBLIC);
+              }
+          }
+          EOF
+
           cat > $J/Prefs.java <<'EOF'
           package dev.local.thermo;
 
@@ -244,6 +296,9 @@ jobs:
               public static boolean overlay(Context c) { return get(c).getBoolean("overlay", false); }
               public static void setOverlay(Context c, boolean v) { get(c).edit().putBoolean("overlay", v).apply(); }
 
+              public static boolean widget(Context c) { return get(c).getBoolean("widget", true); }
+              public static void setWidget(Context c, boolean v) { get(c).edit().putBoolean("widget", v).apply(); }
+
               public static int alpha(Context c) { return get(c).getInt("alpha", 100); }
               public static void setAlpha(Context c, int v) { get(c).edit().putInt("alpha", v).apply(); }
 
@@ -271,6 +326,7 @@ jobs:
                   if (Prefs.overlay(c) && Settings.canDrawOverlays(c)) {
                       try { c.startForegroundService(new Intent(c, OverlayService.class)); } catch (Throwable ignored) {}
                   }
+                  try { TempWidget.refreshAll(c); } catch (Throwable ignored) {}
               }
           }
           EOF
@@ -560,16 +616,30 @@ jobs:
                   if (REFRESH.equals(i.getAction())) refreshAll(c);
               }
 
+              public static boolean placed(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  if (m == null) return false;
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, TempWidget.class));
+                  return ids != null && ids.length > 0;
+              }
+
               public static void push(Context c, AppWidgetManager m, int[] ids) {
-                  if (ids == null || ids.length == 0) return;
-                  TempReader.Reading r = TempReader.best(c);
-                  float a = Prefs.alpha(c) / 100f;
+                  if (m == null || ids == null || ids.length == 0) return;
                   RemoteViews rv = new RemoteViews(c.getPackageName(), R.layout.widget);
-                  rv.setTextViewText(R.id.temp, r == null ? "--°" : String.format(Locale.US, "%.0f°", r.c));
-                  rv.setTextViewText(R.id.sub,
-                          (r == null ? "нет доступа" : r.name) + " · T" + TempReader.status(c));
-                  rv.setFloat(R.id.temp, "setAlpha", a);
-                  rv.setFloat(R.id.sub, "setAlpha", a);
+                  if (!Prefs.widget(c)) {
+                      rv.setTextViewText(R.id.temp, "");
+                      rv.setTextViewText(R.id.sub, "");
+                      rv.setFloat(R.id.temp, "setAlpha", 0f);
+                      rv.setFloat(R.id.sub, "setAlpha", 0f);
+                  } else {
+                      TempReader.Reading r = TempReader.best(c);
+                      float a = Prefs.alpha(c) / 100f;
+                      rv.setTextViewText(R.id.temp, r == null ? "--°" : String.format(Locale.US, "%.0f°", r.c));
+                      rv.setTextViewText(R.id.sub,
+                              (r == null ? "нет доступа" : r.name) + " · T" + TempReader.status(c));
+                      rv.setFloat(R.id.temp, "setAlpha", a);
+                      rv.setFloat(R.id.sub, "setAlpha", a);
+                  }
                   rv.setOnClickPendingIntent(R.id.root, PendingIntent.getBroadcast(
                           c, 0, new Intent(c, TempWidget.class).setAction(REFRESH),
                           PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
@@ -578,6 +648,7 @@ jobs:
 
               public static void refreshAll(Context c) {
                   AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  if (m == null) return;
                   push(c, m, m.getAppWidgetIds(new ComponentName(c, TempWidget.class)));
               }
           }
@@ -620,7 +691,6 @@ jobs:
           package dev.local.thermo;
 
           import android.app.Notification;
-          import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.Service;
           import android.content.ComponentName;
@@ -638,16 +708,13 @@ jobs:
           public class TempService extends Service {
 
               public static volatile boolean running = false;
-              private static final String CH = "thermo";
               private static final int ID = 1;
               private ScheduledExecutorService ex;
 
               @Override public IBinder onBind(Intent i) { return null; }
 
               @Override public void onCreate() {
-                  NotificationManager nm = getSystemService(NotificationManager.class);
-                  nm.createNotificationChannel(new NotificationChannel(
-                          CH, "Температура", NotificationManager.IMPORTANCE_LOW));
+                  Notif.init(this);
                   Notification n = build("…");
                   if (Build.VERSION.SDK_INT >= 34)
                       startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -670,17 +737,16 @@ jobs:
               }
 
               private Notification build(String text) {
-                  return new Notification.Builder(this, CH)
-                          .setSmallIcon(R.drawable.ic_thermo)
+                  return Notif.base(this, Notif.CH_TEMP)
                           .setContentTitle("CPU · T" + TempReader.status(this))
                           .setContentText(text)
-                          .setOngoing(true).setOnlyAlertOnce(true).build();
+                          .build();
               }
 
               @Override public void onDestroy() {
                   running = false;
                   if (ex != null) ex.shutdownNow();
-                  getSystemService(NotificationManager.class).cancel(ID);
+                  try { getSystemService(NotificationManager.class).cancel(ID); } catch (Throwable ignored) {}
               }
           }
           EOF
@@ -689,7 +755,6 @@ jobs:
           package dev.local.thermo;
 
           import android.app.Notification;
-          import android.app.NotificationChannel;
           import android.app.NotificationManager;
           import android.app.Service;
           import android.content.Intent;
@@ -717,7 +782,6 @@ jobs:
           public class OverlayService extends Service {
 
               public static volatile boolean running = false;
-              private static final String CH = "thermo_ov";
               private static final int ID = 2;
 
               private WindowManager wm;
@@ -730,13 +794,11 @@ jobs:
               @Override public IBinder onBind(Intent i) { return null; }
 
               @Override public void onCreate() {
-                  NotificationManager nm = getSystemService(NotificationManager.class);
-                  nm.createNotificationChannel(new NotificationChannel(
-                          CH, "Оверлей", NotificationManager.IMPORTANCE_LOW));
-                  Notification n = new Notification.Builder(this, CH)
-                          .setSmallIcon(R.drawable.ic_thermo)
+                  Notif.init(this);
+                  Notification n = Notif.base(this, Notif.CH_OV)
                           .setContentTitle("Thermo: оверлей включён")
-                          .setOngoing(true).setOnlyAlertOnce(true).build();
+                          .setContentText("Перетащите показатель в любое место экрана")
+                          .build();
                   if (Build.VERSION.SDK_INT >= 34)
                       startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                   else startForeground(ID, n);
@@ -831,7 +893,7 @@ jobs:
                   if (ex != null) ex.shutdownNow();
                   try { if (tv != null) wm.removeView(tv); } catch (Throwable ignored) {}
                   tv = null;
-                  getSystemService(NotificationManager.class).cancel(ID);
+                  try { getSystemService(NotificationManager.class).cancel(ID); } catch (Throwable ignored) {}
               }
           }
           EOF
@@ -841,6 +903,8 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.appwidget.AppWidgetManager;
+          import android.content.ComponentName;
           import android.content.Intent;
           import android.graphics.Typeface;
           import android.net.Uri;
@@ -863,7 +927,7 @@ jobs:
 
               private TextView out, alphaLbl, sizeLbl;
               private TempView tempView;
-              private Button liveBtn, ovBtn, autoBtn, permBtn;
+              private Button liveBtn, ovBtn, widgetBtn, autoBtn, permBtn;
               private final Handler h = new Handler(Looper.getMainLooper());
               private final Runnable loop = new Runnable() {
                   @Override public void run() { render(); h.postDelayed(this, 2000); }
@@ -872,6 +936,7 @@ jobs:
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   Prefs.get(this);
+                  Notif.init(this);
                   float dn = getResources().getDisplayMetrics().density;
                   int pad = Math.round(16 * dn);
 
@@ -913,6 +978,10 @@ jobs:
                       render();
                   });
                   root.addView(ovBtn);
+
+                  widgetBtn = new Button(this);
+                  widgetBtn.setOnClickListener(v -> { toggleWidget(); render(); });
+                  root.addView(widgetBtn);
 
                   autoBtn = new Button(this);
                   autoBtn.setOnClickListener(v -> {
@@ -990,6 +1059,31 @@ jobs:
                   render();
               }
 
+              private void toggleWidget() {
+                  if (!TempWidget.placed(this)) {
+                      AppWidgetManager awm = AppWidgetManager.getInstance(this);
+                      if (awm != null && awm.isRequestPinAppWidgetSupported()) {
+                          Prefs.setWidget(this, true);
+                          boolean ok = awm.requestPinAppWidget(
+                                  new ComponentName(this, TempWidget.class), null, null);
+                          Toast.makeText(this, ok
+                                  ? "Подтвердите добавление виджета на главный экран"
+                                  : "Лаунчер отклонил запрос. Долгий тап по рабочему столу → Виджеты → Thermo",
+                                  Toast.LENGTH_LONG).show();
+                      } else {
+                          Toast.makeText(this,
+                                  "Лаунчер не умеет добавлять из приложения. Долгий тап по рабочему столу → Виджеты → Thermo",
+                                  Toast.LENGTH_LONG).show();
+                      }
+                      return;
+                  }
+                  boolean nv = !Prefs.widget(this);
+                  Prefs.setWidget(this, nv);
+                  TempWidget.refreshAll(this);
+                  Toast.makeText(this, nv ? "Виджет включён"
+                          : "Виджет погашен (место на экране остаётся)", Toast.LENGTH_SHORT).show();
+              }
+
               private void askOverlay() {
                   Toast.makeText(this, "Включите «Показ поверх других приложений» для Thermo",
                           Toast.LENGTH_LONG).show();
@@ -1005,7 +1099,6 @@ jobs:
               @Override protected void onResume() {
                   super.onResume();
                   h.post(loop);
-                  permBtn.setVisibility(Settings.canDrawOverlays(this) ? TextView.GONE : TextView.VISIBLE);
               }
 
               @Override protected void onPause() {
@@ -1019,8 +1112,11 @@ jobs:
                   float hd = TempReader.headroom(this);
                   tempView.set(r == null ? Float.NaN : r.c, r == null ? "" : r.name, st, hd);
 
+                  boolean placed = TempWidget.placed(this);
                   liveBtn.setText(TempService.running ? "LIVE: выключить" : "LIVE: включить");
                   ovBtn.setText(OverlayService.running ? "Оверлей: выключить" : "Оверлей: включить");
+                  widgetBtn.setText(!placed ? "Виджет: добавить на экран"
+                          : (Prefs.widget(this) ? "Виджет: выключить" : "Виджет: включить"));
                   autoBtn.setText(Prefs.auto(this) ? "Автозапуск: вкл" : "Автозапуск: выкл");
                   permBtn.setVisibility(Settings.canDrawOverlays(this) ? TextView.GONE : TextView.VISIBLE);
                   alphaLbl.setText("Прозрачность (виджет и оверлей): " + Prefs.alpha(this) + "%");
@@ -1034,7 +1130,10 @@ jobs:
                   sb.append("оверлей-разреш.: ").append(Settings.canDrawOverlays(this) ? "есть" : "нет").append('\n');
                   sb.append("LIVE           : ").append(TempService.running ? "вкл" : "выкл").append('\n');
                   sb.append("оверлей        : ").append(OverlayService.running ? "вкл" : "выкл").append('\n');
-                  sb.append("автозапуск     : ").append(Prefs.auto(this) ? "вкл" : "выкл").append("\n\n");
+                  sb.append("виджет на экран: ").append(placed ? "да" : "нет").append('\n');
+                  sb.append("виджет показ   : ").append(Prefs.widget(this) ? "вкл" : "выкл").append('\n');
+                  sb.append("автозапуск     : ").append(Prefs.auto(this) ? "вкл" : "выкл").append('\n');
+                  sb.append("уведомления    : MIN (внизу списка)\n\n");
 
                   List<TempReader.Reading> sys = TempReader.sysfs();
                   sb.append("— sysfs (").append(sys.size()).append(") —\n");
@@ -1126,6 +1225,6 @@ jobs:
         run: |
           gh release delete latest --cleanup-tag --yes 2>/dev/null || true
           gh release create latest Thermo.apk \
-            --title "Thermo 1.2 (build ${{ github.run_number }})" \
+            --title "Thermo 1.4 (build ${{ github.run_number }})" \
             --notes "Размер: ${{ steps.apk.outputs.size_kb }} КБ · SHA-256: ${{ steps.apk.outputs.sha }}" \
             --latest
