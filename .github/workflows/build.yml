@@ -54,8 +54,8 @@ jobs:
                   applicationId "dev.local.thermo"
                   minSdk 26
                   targetSdk 35
-                  versionCode 6
-                  versionName "1.5"
+                  versionCode 7
+                  versionName "1.6"
               }
 
               signingConfigs {
@@ -131,6 +131,12 @@ jobs:
                           <action android:name="android.intent.action.BOOT_COMPLETED"/>
                           <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED"/>
                           <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
+
+                  <receiver android:name=".OverlayTapReceiver" android:exported="false">
+                      <intent-filter>
+                          <action android:name="dev.local.thermo.TOGGLE_VIS"/>
                       </intent-filter>
                   </receiver>
 
@@ -214,15 +220,17 @@ jobs:
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
+          import android.app.PendingIntent;
           import android.content.Context;
+          import android.content.Intent;
 
           public final class Notif {
 
               public static final String CH_TEMP = "thermo_main";
-              public static final String CH_OV   = "thermo_ov_main";
-              private static final String[] OLD  = {"thermo", "thermo_ov", "thermo_low", "thermo_ov_low"};
+              public static final String CH_OV   = "thermo_ov_min";
+              private static final String[] OLD  = {
+                      "thermo", "thermo_ov", "thermo_low", "thermo_ov_low", "thermo_ov_main"};
 
-              /** Намеренно старая метка: в основном списке свежие уведомления выше. */
               private static final long OLD_WHEN = 946684800000L;
 
               private Notif() {}
@@ -233,14 +241,12 @@ jobs:
                   for (String old : OLD) {
                       try { nm.deleteNotificationChannel(old); } catch (Throwable ignored) {}
                   }
-                  mk(nm, CH_TEMP, "Температура");
-                  mk(nm, CH_OV, "Оверлей");
+                  mk(nm, CH_TEMP, "Температура", NotificationManager.IMPORTANCE_LOW);
+                  mk(nm, CH_OV, "Оверлей", NotificationManager.IMPORTANCE_MIN);
               }
 
-              private static void mk(NotificationManager nm, String id, String name) {
-                  NotificationChannel ch = new NotificationChannel(
-                          id, name, NotificationManager.IMPORTANCE_LOW);
-                  ch.setDescription("Основной список, без звука; ниже свежих уведомлений");
+              private static void mk(NotificationManager nm, String id, String name, int imp) {
+                  NotificationChannel ch = new NotificationChannel(id, name, imp);
                   ch.setShowBadge(false);
                   ch.setSound(null, null);
                   ch.enableVibration(false);
@@ -260,6 +266,12 @@ jobs:
                           .setPriority(Notification.PRIORITY_LOW)
                           .setSortKey("zzzz_thermo")
                           .setVisibility(Notification.VISIBILITY_PUBLIC);
+              }
+
+              public static PendingIntent tapIntent(Context c) {
+                  return PendingIntent.getBroadcast(c, 10,
+                          new Intent(c, OverlayTapReceiver.class).setAction(OverlayTapReceiver.ACTION),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
               }
           }
           EOF
@@ -303,6 +315,12 @@ jobs:
               public static boolean widget(Context c) { return get(c).getBoolean("widget", true); }
               public static void setWidget(Context c, boolean v) { get(c).edit().putBoolean("widget", v).apply(); }
 
+              public static boolean mono(Context c) { return get(c).getBoolean("mono", false); }
+              public static void setMono(Context c, boolean v) { get(c).edit().putBoolean("mono", v).apply(); }
+
+              public static int ovMode(Context c) { return get(c).getInt("ovmode", 0); }
+              public static void setOvMode(Context c, int v) { get(c).edit().putInt("ovmode", v).apply(); }
+
               public static int alpha(Context c) { return get(c).getInt("alpha", 100); }
               public static void setAlpha(Context c, int v) { get(c).edit().putInt("alpha", v).apply(); }
 
@@ -331,6 +349,38 @@ jobs:
                       try { c.startForegroundService(new Intent(c, OverlayService.class)); } catch (Throwable ignored) {}
                   }
                   try { TempWidget.refreshAll(c); } catch (Throwable ignored) {}
+              }
+          }
+          EOF
+
+          cat > $J/OverlayTapReceiver.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.provider.Settings;
+
+          public class OverlayTapReceiver extends BroadcastReceiver {
+
+              public static final String ACTION = "dev.local.thermo.TOGGLE_VIS";
+
+              @Override public void onReceive(Context c, Intent i) {
+                  if (!ACTION.equals(i.getAction())) return;
+                  if (Prefs.ovMode(c) == 1) {
+                      if (OverlayService.running) {
+                          OverlayService.toggleVisible();
+                      } else if (Settings.canDrawOverlays(c)) {
+                          Prefs.setOverlay(c, true);
+                          try { c.startForegroundService(new Intent(c, OverlayService.class)); }
+                          catch (Throwable ignored) {}
+                      }
+                  } else {
+                      try {
+                          c.startActivity(new Intent(c, MainActivity.class)
+                                  .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      } catch (Throwable ignored) {}
+                  }
               }
           }
           EOF
@@ -674,8 +724,12 @@ jobs:
 
               @Override public void onClick() {
                   TempReader.reset();
-                  Intent i = new Intent(this, TempService.class);
-                  if (TempService.running) stopService(i); else startForegroundService(i);
+                  if (OverlayService.running && Prefs.ovMode(this) == 1) {
+                      OverlayService.toggleVisible();
+                  } else {
+                      Intent i = new Intent(this, TempService.class);
+                      if (TempService.running) stopService(i); else startForegroundService(i);
+                  }
                   refresh();
               }
 
@@ -704,7 +758,6 @@ jobs:
           import android.os.IBinder;
           import android.service.quicksettings.TileService;
 
-          import java.util.Locale;
           import java.util.concurrent.Executors;
           import java.util.concurrent.ScheduledExecutorService;
           import java.util.concurrent.TimeUnit;
@@ -719,7 +772,11 @@ jobs:
 
               @Override public void onCreate() {
                   Notif.init(this);
-                  Notification n = build("…");
+                  Notification n = Notif.base(this, Notif.CH_TEMP)
+                          .setContentTitle("Thermo · мониторинг")
+                          .setContentText("Живая температура: плитка, оверлей, виджет. Тап: оверлей/приложение")
+                          .setContentIntent(Notif.tapIntent(this))
+                          .build();
                   if (Build.VERSION.SDK_INT >= 34)
                       startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                   else startForeground(ID, n);
@@ -730,21 +787,9 @@ jobs:
 
               private void tick() {
                   try {
-                      TempReader.Reading r = TempReader.best(this);
-                      String text = r == null ? "нет доступа к датчикам"
-                              : String.format(Locale.US, "%.1f °C · %s", r.c, r.name);
-                      try { getSystemService(NotificationManager.class).notify(ID, build(text)); }
-                      catch (Throwable ignored) {}
                       TempWidget.refreshAll(this);
                       TileService.requestListeningState(this, new ComponentName(this, TempTile.class));
                   } catch (Throwable ignored) {}
-              }
-
-              private Notification build(String text) {
-                  return Notif.base(this, Notif.CH_TEMP)
-                          .setContentTitle("CPU · T" + TempReader.status(this))
-                          .setContentText(text)
-                          .build();
               }
 
               @Override public void onDestroy() {
@@ -786,27 +831,54 @@ jobs:
           public class OverlayService extends Service {
 
               public static volatile boolean running = false;
+              private static volatile OverlayService instance;
               private static final int ID = 2;
 
               private WindowManager wm;
               private WindowManager.LayoutParams lp;
               private TextView tv;
+              private boolean visible = true;
               private final Handler h = new Handler(Looper.getMainLooper());
               private ExecutorService ex;
               private int sw, sh;
 
               @Override public IBinder onBind(Intent i) { return null; }
 
+              public static void toggleVisible() {
+                  final OverlayService s = instance;
+                  if (s != null) s.h.post(() -> { s.visible = !s.visible; s.applyVis(); });
+              }
+
+              public static void applyMode() {
+                  final OverlayService s = instance;
+                  if (s != null) s.h.post(() -> {
+                      s.visible = Prefs.ovMode(s) == 0;
+                      s.applyVis();
+                  });
+              }
+
+              public static void poke() {
+                  final OverlayService s = instance;
+                  if (s != null) s.h.post(s::tick);
+              }
+
+              private void applyVis() {
+                  if (tv != null) tv.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+              }
+
               @Override public void onCreate() {
+                  instance = this;
                   Notif.init(this);
                   Notification n = Notif.base(this, Notif.CH_OV)
-                          .setContentTitle("Thermo: оверлей включён")
+                          .setContentTitle("Thermo: оверлей")
                           .setContentText("Перетащите показатель в любое место экрана")
+                          .setContentIntent(Notif.tapIntent(this))
                           .build();
                   if (Build.VERSION.SDK_INT >= 34)
                       startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                   else startForeground(ID, n);
                   running = true;
+                  visible = Prefs.ovMode(this) == 0;
 
                   wm = (WindowManager) getSystemService(WINDOW_SERVICE);
                   DisplayMetrics dm = getResources().getDisplayMetrics();
@@ -853,8 +925,13 @@ jobs:
                                   }
                                   return true;
                               case MotionEvent.ACTION_UP:
-                                  if (drag) Prefs.pos(OverlayService.this, lp.x, lp.y);
-                                  else { TempReader.reset(); h.post(OverlayService.this::tick); }
+                                  if (drag) {
+                                      Prefs.pos(OverlayService.this, lp.x, lp.y);
+                                  } else if (Prefs.ovMode(OverlayService.this) == 1) {
+                                      visible = false; applyVis();
+                                  } else {
+                                      TempReader.reset(); h.post(OverlayService.this::tick);
+                                  }
                                   return true;
                           }
                           return false;
@@ -862,6 +939,7 @@ jobs:
                   });
 
                   wm.addView(tv, lp);
+                  applyVis();
                   ex = Executors.newSingleThreadExecutor();
                   h.post(this::tick);
               }
@@ -870,13 +948,15 @@ jobs:
                   if (!running) return;
                   ex.execute(() -> {
                       final TempReader.Reading r = TempReader.best(this);
+                      final boolean mono = Prefs.mono(this);
                       h.post(() -> {
                           if (!running || tv == null) return;
                           if (r == null) { tv.setText("t° n/a"); tv.setTextColor(Color.LTGRAY); }
                           else {
                               tv.setText(String.format(Locale.US, "%.0f°", r.c));
-                              tv.setTextColor(TempView.colorFor(r.c));
+                              tv.setTextColor(mono ? Color.WHITE : TempView.colorFor(r.c));
                           }
+                          tv.setAlpha(Prefs.alpha(this) / 100f);
                           clamp();
                           try { wm.updateViewLayout(tv, lp); } catch (Throwable ignored) {}
                       });
@@ -893,6 +973,7 @@ jobs:
 
               @Override public void onDestroy() {
                   running = false;
+                  instance = null;
                   h.removeCallbacksAndMessages(null);
                   if (ex != null) ex.shutdownNow();
                   try { if (tv != null) wm.removeView(tv); } catch (Throwable ignored) {}
@@ -931,7 +1012,7 @@ jobs:
 
               private TextView out, alphaLbl, sizeLbl;
               private TempView tempView;
-              private Button liveBtn, ovBtn, widgetBtn, autoBtn, permBtn;
+              private Button liveBtn, ovBtn, widgetBtn, autoBtn, permBtn, colorBtn, modeBtn, hideSysBtn;
               private final Handler h = new Handler(Looper.getMainLooper());
               private final Runnable loop = new Runnable() {
                   @Override public void run() { render(); h.postDelayed(this, 2000); }
@@ -983,6 +1064,26 @@ jobs:
                   });
                   root.addView(ovBtn);
 
+                  modeBtn = new Button(this);
+                  modeBtn.setOnClickListener(v -> {
+                      int nv = Prefs.ovMode(this) == 0 ? 1 : 0;
+                      Prefs.setOvMode(this, nv);
+                      OverlayService.applyMode();
+                      Toast.makeText(this, nv == 1
+                              ? "Режим «по тапу»: тап по уведомлению/плитке показывает оверлей, тап по оверлею прячет"
+                              : "Режим «всегда»: оверлей виден постоянно", Toast.LENGTH_LONG).show();
+                      render();
+                  });
+                  root.addView(modeBtn);
+
+                  colorBtn = new Button(this);
+                  colorBtn.setOnClickListener(v -> {
+                      Prefs.setMono(this, !Prefs.mono(this));
+                      OverlayService.poke();
+                      render();
+                  });
+                  root.addView(colorBtn);
+
                   widgetBtn = new Button(this);
                   widgetBtn.setOnClickListener(v -> { toggleWidget(); render(); });
                   root.addView(widgetBtn);
@@ -997,6 +1098,11 @@ jobs:
                       render();
                   });
                   root.addView(autoBtn);
+
+                  hideSysBtn = new Button(this);
+                  hideSysBtn.setText("Скрыть системное уведомление «поверх приложений»");
+                  hideSysBtn.setOnClickListener(v -> hideSystemAlert());
+                  root.addView(hideSysBtn);
 
                   permBtn = new Button(this);
                   permBtn.setText("Разрешить показ поверх приложений");
@@ -1022,10 +1128,7 @@ jobs:
                           Prefs.setAlpha(MainActivity.this, val);
                           alphaLbl.setText("Прозрачность (виджет и оверлей): " + val + "%");
                           TempWidget.refreshAll(MainActivity.this);
-                          if (u && OverlayService.running) {
-                              stopService(new Intent(MainActivity.this, OverlayService.class));
-                              startForegroundService(new Intent(MainActivity.this, OverlayService.class));
-                          }
+                          if (u) OverlayService.poke();
                       }
                       @Override public void onStartTrackingTouch(SeekBar s) {}
                       @Override public void onStopTrackingTouch(SeekBar s) {}
@@ -1061,6 +1164,29 @@ jobs:
                   sv.addView(root);
                   setContentView(sv);
                   render();
+              }
+
+              private void hideSystemAlert() {
+                  Toast.makeText(this,
+                          "Выключите канал «…поверх других приложений» один раз — настройка сохранится навсегда",
+                          Toast.LENGTH_LONG).show();
+                  String ch = "alert_window_notification_channel_" + getPackageName();
+                  try {
+                      Intent i = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS);
+                      i.putExtra(Settings.EXTRA_APP_PACKAGE, "android");
+                      i.putExtra(Settings.EXTRA_CHANNEL_ID, ch);
+                      startActivity(i);
+                  } catch (Throwable t) {
+                      try {
+                          Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                          i.putExtra(Settings.EXTRA_APP_PACKAGE, "android");
+                          startActivity(i);
+                      } catch (Throwable t2) {
+                          Toast.makeText(this,
+                                  "Долгий тап по уведомлению «поверх других приложений» → выключить канал",
+                                  Toast.LENGTH_LONG).show();
+                      }
+                  }
               }
 
               private void toggleWidget() {
@@ -1119,6 +1245,8 @@ jobs:
                   boolean placed = TempWidget.placed(this);
                   liveBtn.setText(TempService.running ? "LIVE: выключить" : "LIVE: включить");
                   ovBtn.setText(OverlayService.running ? "Оверлей: выключить" : "Оверлей: включить");
+                  modeBtn.setText(Prefs.ovMode(this) == 0 ? "Оверлей: всегда" : "Оверлей: по тапу");
+                  colorBtn.setText(Prefs.mono(this) ? "Цвет оверлея: монохром" : "Цвет оверлея: цветной");
                   widgetBtn.setText(!placed ? "Виджет: добавить на экран"
                           : (Prefs.widget(this) ? "Виджет: выключить" : "Виджет: включить"));
                   autoBtn.setText(Prefs.auto(this) ? "Автозапуск: вкл" : "Автозапуск: выкл");
@@ -1134,10 +1262,12 @@ jobs:
                   sb.append("оверлей-разреш.: ").append(Settings.canDrawOverlays(this) ? "есть" : "нет").append('\n');
                   sb.append("LIVE           : ").append(TempService.running ? "вкл" : "выкл").append('\n');
                   sb.append("оверлей        : ").append(OverlayService.running ? "вкл" : "выкл").append('\n');
+                  sb.append("режим оверлея  : ").append(Prefs.ovMode(this) == 0 ? "всегда" : "по тапу").append('\n');
+                  sb.append("цвет оверлея   : ").append(Prefs.mono(this) ? "монохром" : "цветной").append('\n');
                   sb.append("виджет на экран: ").append(placed ? "да" : "нет").append('\n');
                   sb.append("виджет показ   : ").append(Prefs.widget(this) ? "вкл" : "выкл").append('\n');
                   sb.append("автозапуск     : ").append(Prefs.auto(this) ? "вкл" : "выкл").append('\n');
-                  sb.append("уведомления    : LOW, осн. список, старое время\n\n");
+                  sb.append("уведомление    : статичное, не обновляется\n\n");
 
                   List<TempReader.Reading> sys = TempReader.sysfs();
                   sb.append("— sysfs (").append(sys.size()).append(") —\n");
@@ -1229,6 +1359,6 @@ jobs:
         run: |
           gh release delete latest --cleanup-tag --yes 2>/dev/null || true
           gh release create latest Thermo.apk \
-            --title "Thermo 1.5 (build ${{ github.run_number }})" \
+            --title "Thermo 1.6 (build ${{ github.run_number }})" \
             --notes "Размер: ${{ steps.apk.outputs.size_kb }} КБ · SHA-256: ${{ steps.apk.outputs.sha }}" \
             --latest
