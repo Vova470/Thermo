@@ -1,0 +1,638 @@
+name: Thermo — сборка APK
+
+on:
+  push:
+    paths: [ '.github/workflows/build.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: thermo-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # ────────────────────────── ПРОЕКТ: GRADLE ──────────────────────────
+      - name: 'Проект: Gradle'
+        run: |
+          mkdir -p app/src/main/java/dev/local/thermo
+          mkdir -p app/src/main/res/values app/src/main/res/drawable
+          mkdir -p app/src/main/res/layout app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Thermo"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          org.gradle.parallel=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'dev.local.thermo'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId "dev.local.thermo"
+                  minSdk 26
+                  targetSdk 35
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled true
+                      shrinkResources true
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+                      signingConfig signingConfigs.debug
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint { abortOnError false }
+          }
+          EOF
+
+      # ────────────────────── ПРОЕКТ: МАНИФЕСТ + RES ──────────────────────
+      - name: 'Проект: манифест и ресурсы'
+        run: |
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.DUMP"
+                  tools:ignore="ProtectedPermissions"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@drawable/ic_thermo"
+                  android:allowBackup="false"
+                  android:supportsRtl="true">
+
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <receiver android:name=".TempWidget" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+                      </intent-filter>
+                      <meta-data android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info"/>
+                  </receiver>
+
+                  <service android:name=".TempTile" android:exported="true"
+                      android:icon="@drawable/ic_thermo" android:label="@string/app_name"
+                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE"/>
+                      </intent-filter>
+                  </service>
+
+                  <service android:name=".TempService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="CPU temperature readout on an automotive Android box"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="app_name">Thermo</string></resources>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_thermo.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF"
+                  android:pathData="M15,13V5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v8c-1.21,0.91 -2,2.37 -2,4c0,2.76 2.24,5 5,5s5,-2.24 5,-5c0,-1.63 -0.79,-3.09 -2,-4zM12,4c0.55,0 1,0.45 1,1v3h-2V5c0,-0.55 0.45,-1 1,-1z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/layout/widget.xml <<'EOF'
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/root"
+              android:orientation="vertical"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:padding="8dp" android:background="#CC101418">
+              <TextView android:id="@+id/temp"
+                  android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:textSize="26sp" android:textStyle="bold"
+                  android:textColor="#FFFFFFFF" android:text="--°"/>
+              <TextView android:id="@+id/sub"
+                  android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:textSize="10sp" android:textColor="#FF9FB3C8" android:text="tap to refresh"/>
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/res/xml/widget_info.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="110dp" android:minHeight="40dp"
+              android:targetCellWidth="2" android:targetCellHeight="1"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget"
+              android:previewLayout="@layout/widget"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"/>
+          EOF
+
+      # ────────────────────────── ПРОЕКТ: JAVA ────────────────────────────
+      - name: 'Проект: Java'
+        run: |
+          J=app/src/main/java/dev/local/thermo
+
+          cat > $J/TempReader.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.PowerManager;
+
+          import java.io.BufferedReader;
+          import java.io.FileReader;
+          import java.io.InputStreamReader;
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public final class TempReader {
+
+              public static final class Reading {
+                  public final String name; public final float c;
+                  Reading(String n, float c) { name = n; this.c = c; }
+              }
+
+              private static final String[] CPU  = {"cpu", "soc", "tsens", "apc", "mtktscpu"};
+              private static final String[] JUNK = {"socd", "ibat", "vbat", "vph", "bcl", "-lvl"};
+              private static List<String[]> cached;
+
+              private TempReader() {}
+              public static void reset() { cached = null; }
+
+              private static String line(String path) {
+                  try (BufferedReader br = new BufferedReader(new FileReader(path))) {
+                      String s = br.readLine();
+                      return s == null ? null : s.trim();
+                  } catch (Throwable t) { return null; }
+              }
+
+              private static Float norm(long raw) {
+                  float t;
+                  if (raw > 15000) t = raw / 1000f;
+                  else if (raw > 150) t = raw / 10f;
+                  else if (raw > 0) t = raw;
+                  else return null;
+                  return (t >= 0.1f && t <= 150f) ? t : null;
+              }
+
+              private static List<String[]> discover() {
+                  if (cached != null) return cached;
+                  List<String[]> out = new ArrayList<>();
+                  for (int i = 0; i < 100; i++) {
+                      String base = "/sys/class/thermal/thermal_zone" + i, p = base + "/temp";
+                      String s = line(p);
+                      if (s == null) continue;
+                      long raw;
+                      try { raw = Long.parseLong(s); } catch (NumberFormatException e) { continue; }
+                      if (norm(raw) == null) continue;
+                      String type = line(base + "/type");
+                      type = (type == null ? "zone" + i : type).toLowerCase();
+                      boolean junk = false;
+                      for (String k : JUNK) if (type.contains(k)) { junk = true; break; }
+                      if (!junk) out.add(new String[]{type, p});
+                  }
+                  if (!out.isEmpty()) cached = out;
+                  return out;
+              }
+
+              public static List<Reading> sysfs() {
+                  List<Reading> out = new ArrayList<>();
+                  for (String[] z : discover()) {
+                      String s = line(z[1]);
+                      if (s == null) continue;
+                      try {
+                          Float v = norm(Long.parseLong(s));
+                          if (v != null) out.add(new Reading(z[0], v));
+                      } catch (NumberFormatException ignored) {}
+                  }
+                  return out;
+              }
+
+              private static final Pattern HAL = Pattern.compile(
+                      "Temperature\\{mValue=([-0-9.]+),\\s*mType=(\\d+),\\s*mName=([^,}]+)");
+
+              public static boolean hasDump(Context c) {
+                  return c.checkSelfPermission(Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              public static List<Reading> hal(Context c) {
+                  List<Reading> res = new ArrayList<>();
+                  if (!hasDump(c)) return res;
+                  String out;
+                  try {
+                      Process p = new ProcessBuilder("/system/bin/dumpsys", "thermalservice")
+                              .redirectErrorStream(true).start();
+                      StringBuilder sb = new StringBuilder();
+                      try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                          String l; while ((l = br.readLine()) != null) sb.append(l).append('\n');
+                      }
+                      p.waitFor();
+                      out = sb.toString();
+                  } catch (Throwable t) { return res; }
+
+                  Map<String, Float> uniq = new LinkedHashMap<>();
+                  Matcher m = HAL.matcher(out);
+                  while (m.find()) {
+                      float v; int type;
+                      try { v = Float.parseFloat(m.group(1)); type = Integer.parseInt(m.group(2)); }
+                      catch (NumberFormatException e) { continue; }
+                      if (type >= 6 && type <= 8) continue;
+                      if (v < 0.1f || v > 150f) continue;
+                      String n = m.group(3).trim();
+                      if (!uniq.containsKey(n)) uniq.put(n, v);
+                  }
+                  for (Map.Entry<String, Float> e : uniq.entrySet()) res.add(new Reading(e.getKey(), e.getValue()));
+                  return res;
+              }
+
+              public static List<Reading> all(Context c) {
+                  List<Reading> a = sysfs();
+                  return a.isEmpty() ? hal(c) : a;
+              }
+
+              public static Reading best(Context c) {
+                  Reading hot = null, any = null;
+                  for (Reading r : all(c)) {
+                      if (any == null || r.c > any.c) any = r;
+                      for (String k : CPU) if (r.name.contains(k)) {
+                          if (hot == null || r.c > hot.c) hot = r;
+                          break;
+                      }
+                  }
+                  return hot != null ? hot : any;
+              }
+
+              public static int status(Context c) {
+                  if (Build.VERSION.SDK_INT < 29) return -1;
+                  PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+                  return pm == null ? -1 : pm.getCurrentThermalStatus();
+              }
+
+              public static float headroom(Context c) {
+                  if (Build.VERSION.SDK_INT < 30) return Float.NaN;
+                  PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+                  return pm == null ? Float.NaN : pm.getThermalHeadroom(10);
+              }
+          }
+          EOF
+
+          cat > $J/TempWidget.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.widget.RemoteViews;
+
+          import java.util.Locale;
+
+          public class TempWidget extends AppWidgetProvider {
+
+              public static final String REFRESH = "dev.local.thermo.REFRESH";
+
+              @Override public void onUpdate(Context c, AppWidgetManager m, int[] ids) { push(c, m, ids); }
+
+              @Override public void onReceive(Context c, Intent i) {
+                  super.onReceive(c, i);
+                  if (REFRESH.equals(i.getAction())) refreshAll(c);
+              }
+
+              public static void push(Context c, AppWidgetManager m, int[] ids) {
+                  if (ids == null || ids.length == 0) return;
+                  TempReader.Reading r = TempReader.best(c);
+                  RemoteViews rv = new RemoteViews(c.getPackageName(), R.layout.widget);
+                  rv.setTextViewText(R.id.temp, r == null ? "--°" : String.format(Locale.US, "%.0f°", r.c));
+                  rv.setTextViewText(R.id.sub,
+                          (r == null ? "нет доступа" : r.name) + " · T" + TempReader.status(c));
+                  rv.setOnClickPendingIntent(R.id.root, PendingIntent.getBroadcast(
+                          c, 0, new Intent(c, TempWidget.class).setAction(REFRESH),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+                  for (int id : ids) m.updateAppWidget(id, rv);
+              }
+
+              public static void refreshAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  push(c, m, m.getAppWidgetIds(new ComponentName(c, TempWidget.class)));
+              }
+          }
+          EOF
+
+          cat > $J/TempTile.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.content.Intent;
+          import android.os.Build;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+
+          import java.util.Locale;
+
+          public class TempTile extends TileService {
+
+              @Override public void onStartListening() { refresh(); }
+
+              @Override public void onClick() {
+                  TempReader.reset();
+                  Intent i = new Intent(this, TempService.class);
+                  if (TempService.running) stopService(i); else startForegroundService(i);
+                  refresh();
+              }
+
+              private void refresh() {
+                  Tile t = getQsTile();
+                  if (t == null) return;
+                  TempReader.Reading r = TempReader.best(this);
+                  t.setState(Tile.STATE_INACTIVE);
+                  t.setLabel(r == null ? "t° n/a" : String.format(Locale.US, "%.0f°C", r.c));
+                  if (Build.VERSION.SDK_INT >= 29) t.setSubtitle(r == null ? "нет доступа" : r.name);
+                  t.updateTile();
+              }
+          }
+          EOF
+
+          cat > $J/TempService.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.service.quicksettings.TileService;
+
+          import java.util.Locale;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.ScheduledExecutorService;
+          import java.util.concurrent.TimeUnit;
+
+          public class TempService extends Service {
+
+              public static volatile boolean running = false;
+              private static final String CH = "thermo";
+              private static final int ID = 1;
+              private ScheduledExecutorService ex;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public void onCreate() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(
+                          CH, "Температура", NotificationManager.IMPORTANCE_LOW));
+                  Notification n = build("…");
+                  if (Build.VERSION.SDK_INT >= 34)
+                      startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  else startForeground(ID, n);
+                  running = true;
+                  ex = Executors.newSingleThreadScheduledExecutor();
+                  ex.scheduleWithFixedDelay(this::tick, 0, 10, TimeUnit.SECONDS);
+              }
+
+              private void tick() {
+                  try {
+                      TempReader.Reading r = TempReader.best(this);
+                      String text = r == null ? "нет доступа к датчикам"
+                              : String.format(Locale.US, "%.1f °C · %s", r.c, r.name);
+                      getSystemService(NotificationManager.class).notify(ID, build(text));
+                      TempWidget.refreshAll(this);
+                      TileService.requestListeningState(this, new ComponentName(this, TempTile.class));
+                  } catch (Throwable ignored) {}
+              }
+
+              private Notification build(String text) {
+                  return new Notification.Builder(this, CH)
+                          .setSmallIcon(R.drawable.ic_thermo)
+                          .setContentTitle("CPU · T" + TempReader.status(this))
+                          .setContentText(text)
+                          .setOngoing(true).setOnlyAlertOnce(true).build();
+              }
+
+              @Override public void onDestroy() {
+                  running = false;
+                  if (ex != null) ex.shutdownNow();
+                  getSystemService(NotificationManager.class).cancel(ID);
+              }
+          }
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package dev.local.thermo;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Typeface;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import java.util.List;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+
+              private TextView out;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  int pad = (int) (16 * getResources().getDisplayMetrics().density);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  out = new TextView(this);
+                  out.setTextSize(13);
+                  out.setTypeface(Typeface.MONOSPACE);
+
+                  Button refresh = new Button(this);
+                  refresh.setText("Обновить");
+                  refresh.setOnClickListener(v -> { TempReader.reset(); render(); });
+
+                  Button live = new Button(this);
+                  live.setText("LIVE: вкл / выкл");
+                  live.setOnClickListener(v -> {
+                      Intent i = new Intent(this, TempService.class);
+                      if (TempService.running) stopService(i); else startForegroundService(i);
+                      render();
+                  });
+
+                  root.addView(refresh);
+                  root.addView(live);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      Button perm = new Button(this);
+                      perm.setText("Разрешить уведомления");
+                      perm.setOnClickListener(v ->
+                              requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1));
+                      root.addView(perm);
+                  }
+                  root.addView(out);
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setFitsSystemWindows(true);
+                  sv.addView(root);
+                  setContentView(sv);
+                  render();
+              }
+
+              @Override protected void onResume() { super.onResume(); render(); }
+
+              private void render() {
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("thermal status : T").append(TempReader.status(this)).append('\n');
+                  float h = TempReader.headroom(this);
+                  sb.append("headroom(10s)  : ")
+                    .append(Float.isNaN(h) ? "n/a" : String.format(Locale.US, "%.2f", h)).append('\n');
+                  sb.append("DUMP           : ").append(TempReader.hasDump(this) ? "есть" : "нет").append('\n');
+                  sb.append("LIVE           : ").append(TempService.running ? "вкл" : "выкл").append("\n\n");
+
+                  List<TempReader.Reading> sys = TempReader.sysfs();
+                  sb.append("— sysfs (").append(sys.size()).append(") —\n");
+                  for (TempReader.Reading r : sys) sb.append(String.format(Locale.US, "%6.1f  %s%n", r.c, r.name));
+                  if (sys.isEmpty()) {
+                      List<TempReader.Reading> hal = TempReader.hal(this);
+                      sb.append("\n— Thermal HAL (").append(hal.size()).append(") —\n");
+                      for (TempReader.Reading r : hal) sb.append(String.format(Locale.US, "%6.1f  %s%n", r.c, r.name));
+                      if (hal.isEmpty()) sb.append("\nВыдать DUMP по adb и нажать «Обновить».\n");
+                  }
+                  out.setText(sb.toString());
+                  TempWidget.refreshAll(this);
+              }
+          }
+          EOF
+
+      # ────────────────────────── ОКРУЖЕНИЕ ───────────────────────────────
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: SDK 35
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      # ────────────────────── КЛЮЧ ПОДПИСИ ────────────────────────────────
+      - name: Восстановить ключ подписи
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ -f signing/keystore.b64 ]; then
+            base64 -d signing/keystore.b64 > "$HOME/.android/debug.keystore"
+            echo "Ключ восстановлен из репозитория — подпись стабильна"
+          else
+            echo "Первая сборка: AGP создаст ключ, следующий шаг сохранит его в репо"
+          fi
+
+      # ────────────────────────── СБОРКА ──────────────────────────────────
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Сборка release APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Сохранить ключ в репозиторий (один раз)
+        run: |
+          if [ ! -f signing/keystore.b64 ]; then
+            mkdir -p signing
+            base64 -w0 "$HOME/.android/debug.keystore" > signing/keystore.b64
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add signing/keystore.b64
+            git commit -m "chore: stable signing key [skip ci]"
+            git push
+          fi
+
+      # ────────────────────────── ПУБЛИКАЦИЯ ──────────────────────────────
+      - name: APK и метаданные
+        id: apk
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk Thermo.apk
+          SIZE=$(stat -c%s Thermo.apk)
+          SHA=$(sha256sum Thermo.apk | cut -d' ' -f1)
+          KB=$((SIZE/1024))
+          echo "size_kb=$KB" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA"    >> "$GITHUB_OUTPUT"
+          {
+            echo "## Thermo APK"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Размер | ${KB} КБ (${SIZE} Б) |"
+            echo "| SHA-256 | \`${SHA}\` |"
+            echo "| Прямая ссылка | https://github.com/${{ github.repository }}/releases/latest/download/Thermo.apk |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Thermo-APK
+          path: Thermo.apk
+
+      - name: Release latest (прямая ссылка на APK)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --cleanup-tag --yes 2>/dev/null || true
+          gh release create latest Thermo.apk \
+            --title "Thermo 1.0 (build ${{ github.run_number }})" \
+            --notes "Размер: ${{ steps.apk.outputs.size_kb }} КБ · SHA-256: ${{ steps.apk.outputs.sha }}" \
+            --latest
