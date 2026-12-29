@@ -54,8 +54,8 @@ jobs:
                   applicationId "dev.local.thermo"
                   minSdk 26
                   targetSdk 35
-                  versionCode 5
-                  versionName "1.4"
+                  versionCode 6
+                  versionName "1.5"
               }
 
               signingConfigs {
@@ -218,9 +218,12 @@ jobs:
 
           public final class Notif {
 
-              public static final String CH_TEMP = "thermo_low";
-              public static final String CH_OV   = "thermo_ov_low";
-              private static final String[] OLD  = {"thermo", "thermo_ov"};
+              public static final String CH_TEMP = "thermo_main";
+              public static final String CH_OV   = "thermo_ov_main";
+              private static final String[] OLD  = {"thermo", "thermo_ov", "thermo_low", "thermo_ov_low"};
+
+              /** Намеренно старая метка: в основном списке свежие уведомления выше. */
+              private static final long OLD_WHEN = 946684800000L;
 
               private Notif() {}
 
@@ -236,8 +239,8 @@ jobs:
 
               private static void mk(NotificationManager nm, String id, String name) {
                   NotificationChannel ch = new NotificationChannel(
-                          id, name, NotificationManager.IMPORTANCE_MIN);
-                  ch.setDescription("Тихое уведомление: внизу списка, без звука и вибрации");
+                          id, name, NotificationManager.IMPORTANCE_LOW);
+                  ch.setDescription("Основной список, без звука; ниже свежих уведомлений");
                   ch.setShowBadge(false);
                   ch.setSound(null, null);
                   ch.enableVibration(false);
@@ -251,9 +254,10 @@ jobs:
                           .setSmallIcon(R.drawable.ic_thermo)
                           .setOngoing(true)
                           .setOnlyAlertOnce(true)
+                          .setWhen(OLD_WHEN)
                           .setShowWhen(false)
                           .setCategory(Notification.CATEGORY_SERVICE)
-                          .setPriority(Notification.PRIORITY_MIN)
+                          .setPriority(Notification.PRIORITY_LOW)
                           .setSortKey("zzzz_thermo")
                           .setVisibility(Notification.VISIBILITY_PUBLIC);
               }
@@ -1133,7 +1137,7 @@ jobs:
                   sb.append("виджет на экран: ").append(placed ? "да" : "нет").append('\n');
                   sb.append("виджет показ   : ").append(Prefs.widget(this) ? "вкл" : "выкл").append('\n');
                   sb.append("автозапуск     : ").append(Prefs.auto(this) ? "вкл" : "выкл").append('\n');
-                  sb.append("уведомления    : MIN (внизу списка)\n\n");
+                  sb.append("уведомления    : LOW, осн. список, старое время\n\n");
 
                   List<TempReader.Reading> sys = TempReader.sysfs();
                   sb.append("— sysfs (").append(sys.size()).append(") —\n");
@@ -1225,6 +1229,6 @@ jobs:
         run: |
           gh release delete latest --cleanup-tag --yes 2>/dev/null || true
           gh release create latest Thermo.apk \
-            --title "Thermo 1.4 (build ${{ github.run_number }})" \
+            --title "Thermo 1.5 (build ${{ github.run_number }})" \
             --notes "Размер: ${{ steps.apk.outputs.size_kb }} КБ · SHA-256: ${{ steps.apk.outputs.sha }}" \
             --latest
